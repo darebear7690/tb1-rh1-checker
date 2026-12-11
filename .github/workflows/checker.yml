@@ -1,0 +1,70 @@
+name: rh1-checker
+# FROZEN (RH-1 v5; v3.3 logic + run binding from rh1-key env var, main locked). Lives ONLY in darebear7690/tb1-rh1-checker. No placeholders: the approval record (commit,
+# workflow blob, slots, environment, app slug) is frozen INSIDE rh1_checker.py, whose hash is pinned below.
+# The only input is a run-id POINTER; authorization is decided from the frozen record, not from the input.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: { description: "Candidate run id to evaluate (pointer only)", required: true }
+permissions: {}
+concurrency:
+  group: rh1-checker
+  cancel-in-progress: false
+env:
+  CHECKER_SHA256: "88faa4660743cce891d9ed1068f0a4e1f768f5ab2c6d0e6e922969a11b4a1262"
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: rh1-key   # App key is an ENVIRONMENT secret; rh1-key allows only protected main (enforced before the job)
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Verify checker revision and input BEFORE any key use
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          printf '%s  rh1_checker.py\n' "$CHECKER_SHA256" | sha256sum -c --strict -
+          printf '%s' "$RUN_ID" | grep -Eq '^[0-9]{1,20}$'
+      - name: Materialize the owner's run binding BEFORE any key use (rh1-key environment variable, not git)
+        env:
+          AUTH_RUNS: ${{ vars.RH1_AUTHORIZED_RUNS }}   # set in Settings > Environments > rh1-key; main stays locked
+        run: |
+          set -euo pipefail
+          test ! -e authorized_runs.json            # never taken from the repo tree
+          printf '%s' "$AUTH_RUNS" > authorized_runs.json
+          python3 -I -c 'import json,re,sys;d=json.load(open("authorized_runs.json"));assert isinstance(d,dict) and d and all(re.fullmatch(r"rh-[a-z0-9]+",k) and isinstance(v,str) and re.fullmatch(r"[0-9]{1,20}",v) for k,v in d.items())'
+          sha256sum authorized_runs.json
+      - name: App installation token (candidate repo only) — first and only key use
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RH1_GATE_APP_ID }}
+          private-key: ${{ secrets.RH1_GATE_APP_KEY }}
+          owner: darebear7690
+          repositories: tb1-rh1-rehearsal
+      - name: Run the pinned checker
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          printf '%s  rh1_checker.py\n' "$CHECKER_SHA256" | sha256sum -c --strict -
+          printf '%s' "$RUN_ID" | grep -Eq '^[0-9]{1,20}$'
+          rc=0
+          test -f authorized_runs.json   # owner-written {slot: run_id} from the rh1-key environment variable
+          python3 -I rh1_checker.py --run-id "$RUN_ID" --authorized-runs authorized_runs.json --transcript transcript.json || rc=$?
+          cat transcript.json
+          exit "$rc"
+      - name: Keep the transcript (evidence)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rh1-checker-transcript-${{ inputs.run_id }}
+          path: transcript.json
+          retention-days: 30
